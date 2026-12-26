@@ -1,0 +1,14 @@
+/target
+*.sqlite3*
+*.key
+*.ipa
+*.enc
+*.mobileprovision
+*.mobiledevicepairing
+*.plist
+*.asb
+*.log
+.tmp-*
+.DS_Store
+node_modules/
+dist/
