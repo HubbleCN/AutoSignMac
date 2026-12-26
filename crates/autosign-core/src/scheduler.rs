@@ -41,7 +41,7 @@ pub trait RenewalEngine {
         &mut self,
         app: &AppRow,
         now: i64,
-        report: &mut dyn FnMut(&str, &str),
+        report: &mut dyn FnMut(&str, &str) -> Result<(), RenewalError>,
     ) -> Result<ProvisionResult, RenewalError>;
     fn verify(
         &mut self,
@@ -86,7 +86,7 @@ impl<'a> RenewalEngine for LiveRenewalEngine<'a> {
         &mut self,
         app: &AppRow,
         _now: i64,
-        report: &mut dyn FnMut(&str, &str),
+        report: &mut dyn FnMut(&str, &str) -> Result<(), RenewalError>,
     ) -> Result<ProvisionResult, RenewalError> {
         let devs = devices::list_devices().map_err(|e| RenewalError::Offline(e.to_string()))?;
         let Some(dev) = devs
@@ -108,7 +108,7 @@ impl<'a> RenewalEngine for LiveRenewalEngine<'a> {
         let report_ipa =
             ipa::preflight_ipa(&tmp_ipa).map_err(|e| RenewalError::Failed(e.to_string()))?;
 
-        report("signing", "正在通过 Xcode 刷新 7 天描述文件…");
+        report("signing", "正在通过 Xcode 刷新 7 天描述文件…")?;
         let (raw_prof, prof) = xcode::provision_fresh_profile(
             &app.team_id,
             &app.signed_bundle_id,
@@ -126,6 +126,7 @@ impl<'a> RenewalEngine for LiveRenewalEngine<'a> {
 
         let mut ext_profiles = HashMap::new();
         for ext in &report_ipa.extensions {
+            report("signing", "正在刷新扩展描述文件…")?;
             let new_ext_bundle = if !report_ipa.bundle_id.is_empty()
                 && ext.bundle_id.starts_with(&report_ipa.bundle_id)
             {
@@ -154,7 +155,7 @@ impl<'a> RenewalEngine for LiveRenewalEngine<'a> {
             ext_profiles.insert(new_ext_bundle, (ext_raw, ext_prof));
         }
 
-        report("signing", "正在使用本机钥匙串证书重签 IPA…");
+        report("signing", "正在使用本机钥匙串证书重签 IPA…")?;
         let resign_dir = work_dir.join("app");
         let signed_app = ipa::resign_ipa(
             &tmp_ipa,
@@ -168,7 +169,7 @@ impl<'a> RenewalEngine for LiveRenewalEngine<'a> {
         )
         .map_err(|e| RenewalError::Failed(e.to_string()))?;
 
-        report("installing", "正在向设备保数据覆盖安装…");
+        report("installing", "正在向设备保数据覆盖安装…")?;
         devices::install_app_bundle(&dev.identifier, &signed_app).map_err(|e| match e {
             devices::DeviceError::Offline(m) => RenewalError::Offline(m),
             devices::DeviceError::Locked(m) => RenewalError::Locked(m),
@@ -243,14 +244,16 @@ pub fn run_tick_with_hook<E: RenewalEngine, H: FnMut()>(
     let mut verified_count = 0usize;
 
     // 1. First recover any open jobs left in `signing` / `installing` / `verifying` (verify before re-installing!)
-    for job in store.list_jobs()? {
-        if job.ended.is_some() {
-            continue;
-        }
+    for job in store.open_jobs(None)? {
         if let Some(app_id) = job.app_id {
             if let Some(app) = store.get_app(app_id)? {
                 if matches!(job.state.as_str(), "installing" | "verifying") {
-                    match engine.verify(&app, "", app.expires) {
+                    let result = engine.verify(&app, "", app.expires);
+                    let tx = store.begin_write()?;
+                    if !store.is_job_open(job.id)? {
+                        continue;
+                    }
+                    match result {
                         Ok(res) if res.ok => {
                             let resolved_uuid = if !res.profile_uuid.is_empty() {
                                 res.profile_uuid.as_str()
@@ -272,6 +275,7 @@ pub fn run_tick_with_hook<E: RenewalEngine, H: FnMut()>(
                                 Some(now),
                                 now,
                             )?;
+                            tx.commit()?;
                             on_change();
                             verified_count += 1;
                             continue;
@@ -286,15 +290,18 @@ pub fn run_tick_with_hook<E: RenewalEngine, H: FnMut()>(
                                 None,
                                 now,
                             )?;
+                            tx.commit()?;
                             on_change();
                         }
                         Err(RenewalError::Offline(msg)) => {
                             store.update_job(job.id, "offline", &msg, job.attempts, now + 60, None, now)?;
+                            tx.commit()?;
                             on_change();
                             continue;
                         }
                         Err(RenewalError::Locked(msg)) => {
                             store.update_job(job.id, "locked", &msg, job.attempts, now + 60, None, now)?;
+                            tx.commit()?;
                             on_change();
                             continue;
                         }
@@ -310,10 +317,8 @@ pub fn run_tick_with_hook<E: RenewalEngine, H: FnMut()>(
         let Some(app) = store.get_app(snapshot.id)? else {
             continue;
         };
-        let existing = store
-            .list_jobs()?
-            .into_iter()
-            .find(|j| j.app_id == Some(app.id) && j.ended.is_none());
+        let tx = store.begin_write()?;
+        let existing = store.open_jobs(Some(app.id))?.into_iter().next();
 
         let (job_id, attempts) = match existing {
             Some(j) => {
@@ -323,7 +328,7 @@ pub fn run_tick_with_hook<E: RenewalEngine, H: FnMut()>(
                 (j.id, j.attempts)
             }
             None => {
-                if !app.enabled {
+                if !app.enabled || app.ipa_hash.is_empty() {
                     continue;
                 }
                 let due = app.expires == 0 || (app.expires - now) <= policy.hours * 3600;
@@ -331,39 +336,41 @@ pub fn run_tick_with_hook<E: RenewalEngine, H: FnMut()>(
                     continue;
                 }
                 let id = store.create_job(&app.name, "renew", Some(app.id), "queued", "进入续签窗口", now)?;
-                on_change();
                 (id, 0)
             }
         };
 
-        // Check device connectivity & lock state first (offline/locked NEVER increments attempts)
-        let probe_res = engine.probe_device(&app.device_udid);
-        if !store.is_job_open(job_id)? {
+        tx.commit()?;
+
+        // All phases use the same suspension and retry rules. Only hold a write
+        // transaction while committing results, never during an external call.
+        let record_failure = |error: RenewalError| -> Result<(), crate::store::StoreError> {
+            let tx = store.begin_write()?;
+            if !store.is_job_open(job_id)? {
+                return Ok(());
+            }
+            let (state, msg, count, retry_at) = match error {
+                RenewalError::Offline(msg) => ("offline", msg, attempts, now + policy.scan * 60),
+                RenewalError::Locked(msg) => ("locked", msg, attempts, now + 60),
+                RenewalError::AuthRequired(msg) => ("auth", msg, attempts, 0),
+                RenewalError::Failed(msg) if attempts + 1 >= policy.threshold => {
+                    ("paused", msg, attempts + 1, 0)
+                }
+                RenewalError::Failed(msg) => ("retry", msg, attempts + 1, now + policy.retry * 60),
+            };
+            store.update_job(job_id, state, &msg, count, retry_at, None, now)?;
+            store.update_app_error(app.id, state, &msg)?;
+            tx.commit()?;
+            Ok(())
+        };
+
+        if let Err(error) = engine.probe_device(&app.device_udid) {
+            record_failure(error)?;
+            on_change();
             continue;
         }
-        match probe_res {
-            Ok(_) => {}
-            Err(RenewalError::Offline(msg)) => {
-                store.update_job(job_id, "offline", &msg, attempts, now + policy.scan * 60, None, now)?;
-                store.update_app_error(app.id, "offline", &msg)?;
-                on_change();
-                continue;
-            }
-            Err(RenewalError::Locked(msg)) => {
-                store.update_job(job_id, "locked", &msg, attempts, now + 60, None, now)?;
-                store.update_app_error(app.id, "locked", &msg)?;
-                on_change();
-                continue;
-            }
-            Err(e) => {
-                let next_attempts = attempts + 1;
-                let state = if next_attempts >= policy.threshold { "paused" } else { "retry" };
-                let ended = if state == "paused" { Some(now) } else { None };
-                store.update_job(job_id, state, &e.to_string(), next_attempts, now + policy.retry * 60, ended, now)?;
-                store.update_app_error(app.id, state, &e.to_string())?;
-                on_change();
-                continue;
-            }
+        if !store.is_job_open(job_id)? {
+            continue;
         }
 
         // Re-fetch fresh AppRow right before installing in case a concurrent build updated ipa_hash.
@@ -372,88 +379,46 @@ pub fn run_tick_with_hook<E: RenewalEngine, H: FnMut()>(
         };
 
         let mut progress_cb = |phase: &str, msg: &str| {
-            if store.is_job_open(job_id).unwrap_or(false) {
-                let _ = store.update_job(job_id, phase, msg, attempts, 0, None, now);
-                on_change();
+            store.update_job(job_id, phase, msg, attempts, 0, None, now)
+                .map_err(|e| RenewalError::Failed(e.to_string()))?;
+            on_change();
+            if !store.is_job_open(job_id).map_err(|e| RenewalError::Failed(e.to_string()))? {
+                return Err(RenewalError::Failed("任务已取消".into()));
             }
+            Ok(())
         };
 
-        let install_res = engine.refresh_and_install(&app, now, &mut progress_cb);
-        if !store.is_job_open(job_id)? {
+        let prov = match engine.refresh_and_install(&app, now, &mut progress_cb) {
+            Ok(prov) => prov,
+            Err(error) => {
+                record_failure(error)?;
+                on_change();
+                continue;
+            }
+        };
+        if let Err(error) = progress_cb("verifying", "正在核验设备应用与描述文件到期时间…") {
+            record_failure(error)?;
+            on_change();
             continue;
         }
-        match install_res {
-            Ok(prov) => {
-                store.update_job(job_id, "verifying", "正在核验设备应用与描述文件到期时间…", attempts, 0, None, now)?;
-                on_change();
-                let verify_res = engine.verify(&app, &prov.profile_uuid, app.expires);
+        match engine.verify(&app, &prov.profile_uuid, app.expires) {
+            Ok(v) if v.ok => {
+                let tx = store.begin_write()?;
                 if !store.is_job_open(job_id)? {
                     continue;
                 }
-                match verify_res {
-                    Ok(v) if v.ok => {
-                        store.update_app_verified(app.id, &prov.profile_uuid, v.profile_expires_ts, now)?;
-                        store.update_job(
-                            job_id,
-                            "verified",
-                            "覆盖安装并核验描述文件到期时间推进成功",
-                            attempts,
-                            0,
-                            Some(now),
-                            now,
-                        )?;
-                        on_change();
-                        verified_count += 1;
-                    }
-                    Ok(v) => {
-                        let next_attempts = attempts + 1;
-                        let state = if next_attempts >= policy.threshold { "paused" } else { "retry" };
-                        let ended = if state == "paused" { Some(now) } else { None };
-                        store.update_job(job_id, state, &v.reason, next_attempts, now + policy.retry * 60, ended, now)?;
-                        store.update_app_error(app.id, state, &v.reason)?;
-                        on_change();
-                    }
-                    Err(RenewalError::Offline(msg)) => {
-                        store.update_job(job_id, "offline", &msg, attempts, now + policy.scan * 60, None, now)?;
-                        on_change();
-                    }
-                    Err(RenewalError::Locked(msg)) => {
-                        store.update_job(job_id, "locked", &msg, attempts, now + 60, None, now)?;
-                        on_change();
-                    }
-                    Err(e) => {
-                        let next_attempts = attempts + 1;
-                        let state = if next_attempts >= policy.threshold { "paused" } else { "retry" };
-                        let ended = if state == "paused" { Some(now) } else { None };
-                        store.update_job(job_id, state, &e.to_string(), next_attempts, now + policy.retry * 60, ended, now)?;
-                        on_change();
-                    }
-                }
+                store.update_app_verified(app.id, &prov.profile_uuid, v.profile_expires_ts, now)?;
+                store.update_job(
+                    job_id, "verified", "覆盖安装并核验描述文件到期时间推进成功",
+                    attempts, 0, Some(now), now,
+                )?;
+                tx.commit()?;
+                verified_count += 1;
             }
-            Err(RenewalError::Offline(msg)) => {
-                store.update_job(job_id, "offline", &msg, attempts, now + policy.scan * 60, None, now)?;
-                store.update_app_error(app.id, "offline", &msg)?;
-                on_change();
-            }
-            Err(RenewalError::Locked(msg)) => {
-                store.update_job(job_id, "locked", &msg, attempts, now + 60, None, now)?;
-                store.update_app_error(app.id, "locked", &msg)?;
-                on_change();
-            }
-            Err(RenewalError::AuthRequired(msg)) => {
-                store.update_job(job_id, "auth", &msg, attempts, 0, Some(now), now)?;
-                store.update_app_error(app.id, "auth", &msg)?;
-                on_change();
-            }
-            Err(RenewalError::Failed(msg)) => {
-                let next_attempts = attempts + 1;
-                let state = if next_attempts >= policy.threshold { "paused" } else { "retry" };
-                let ended = if state == "paused" { Some(now) } else { None };
-                store.update_job(job_id, state, &msg, next_attempts, now + policy.retry * 60, ended, now)?;
-                store.update_app_error(app.id, state, &msg)?;
-                on_change();
-            }
+            Ok(v) => record_failure(RenewalError::Failed(v.reason))?,
+            Err(error) => record_failure(error)?,
         }
+        on_change();
     }
 
     Ok(verified_count)
@@ -487,13 +452,13 @@ mod tests {
             &mut self,
             app: &AppRow,
             now: i64,
-            report: &mut dyn FnMut(&str, &str),
+            report: &mut dyn FnMut(&str, &str) -> Result<(), RenewalError>,
         ) -> Result<ProvisionResult, RenewalError> {
-            report("signing", "mock signing");
+            report("signing", "mock signing")?;
             if self.auth_fail {
                 return Err(RenewalError::AuthRequired("need xcode login".to_string()));
             }
-            report("installing", "mock installing");
+            report("installing", "mock installing")?;
             self.install_calls += 1;
             self.seq += 1;
             let expires = if self.reject_verify_same_expiry {
@@ -604,10 +569,34 @@ mod tests {
         run_tick(&store, &mut engine, now + 20 * 3600).unwrap();
         let job2 = store.list_jobs().unwrap().into_iter().next().unwrap();
         assert_eq!(job2.state, "auth");
-        assert!(job2.ended.is_some());
+        assert!(job2.ended.is_none());
+        for i in 21..31 {
+            run_tick(&store, &mut engine, now + i * 3600).unwrap();
+        }
+        assert_eq!(store.list_jobs().unwrap(), vec![job2]);
 
         // App must still exist
         assert!(store.get_app(app_id).unwrap().is_some());
+    }
+
+    #[test]
+    fn cancellation_during_signing_stops_installation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let controller = Store::open(dir.path()).unwrap();
+        let app = store.insert_app("Test", "a", "a", "h", "u", "t", "s", true, 1).unwrap();
+        let job = store.enqueue_manual_job(app, "renew", "start", 2).unwrap();
+        let mut engine = MockEngine {
+            online: true, locked: false, auth_fail: false,
+            reject_verify_same_expiry: false, seq: 0, install_calls: 0,
+        };
+        run_tick_with_hook(&store, &mut engine, 3, || {
+            if controller.list_jobs().unwrap()[0].state == "signing" {
+                controller.cancel_job(job, 4).unwrap();
+            }
+        }).unwrap();
+        assert_eq!(engine.install_calls, 0);
+        assert_eq!(store.list_jobs().unwrap()[0].state, "cancelled");
     }
 
     #[test]
@@ -635,6 +624,14 @@ mod tests {
         let job = store.list_jobs().unwrap().into_iter().next().unwrap();
         assert_eq!(job.state, "retry");
         assert_eq!(job.attempts, 1);
+        for i in 1..12 {
+            run_tick(&store, &mut engine, now + i * 3600).unwrap();
+        }
+        let jobs = store.list_jobs().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].state, "paused");
+        assert_eq!(jobs[0].attempts, store.get_policy().unwrap().threshold);
+        assert!(jobs[0].ended.is_none());
     }
 
     #[test]
@@ -784,7 +781,7 @@ mod tests {
                 &mut self,
                 app: &AppRow,
                 now: i64,
-                _report: &mut dyn FnMut(&str, &str),
+                _report: &mut dyn FnMut(&str, &str) -> Result<(), RenewalError>,
             ) -> Result<ProvisionResult, RenewalError> {
                 self.seen_hash = app.ipa_hash.clone();
                 Ok(ProvisionResult {

@@ -26,6 +26,7 @@ pub struct AppState {
     pub state_dir: PathBuf,
     pub worker: Arc<Mutex<WorkerStatus>>,
     pub tick_notify: Arc<Notify>,
+    pub scheduler_lock: Arc<tokio::sync::Mutex<()>>,
     pub build_lock: Arc<tokio::sync::Mutex<()>>,
     pub xcode_cache: Arc<Mutex<XcodeCache>>,
     pub tray_status_item: Arc<Mutex<Option<MenuItem<tauri::Wry>>>>,

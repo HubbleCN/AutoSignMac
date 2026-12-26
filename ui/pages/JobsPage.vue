@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed } from "vue";
+import { ref, computed, watch } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import {
   Ban,
@@ -35,34 +35,51 @@ const { data, page, now, busy, sync, task } = useDesktop();
 const jobFilter = ref<"all" | "active" | "done" | "attention">("all");
 const expandedJobs = ref<Record<number, boolean>>({});
 
+const visibleCount = ref(80);
+watch(jobFilter, () => { visibleCount.value = 80; });
+
+function needsAttention(job: JobRow) {
+  return job.state === "failed" || (job.ended === null && ATTENTION_STATES.has(job.state));
+}
+
 const jobCounts = computed(() => ({
   all: data.value.jobs.length,
-  active: data.value.jobs.filter((j) => ACTIVE_STATES.has(j.state) || j.ended === null).length,
+  active: data.value.jobs.filter((j) => j.ended === null && ACTIVE_STATES.has(j.state)).length,
   done: data.value.jobs.filter((j) => j.state === "verified" || j.state === "cancelled").length,
-  attention: data.value.jobs.filter((j) => ATTENTION_STATES.has(j.state)).length,
+  attention: data.value.jobs.filter(needsAttention).length,
 }));
 
 const filteredJobs = computed(() => {
-  const list = data.value.jobs.slice(0, 80);
+  const list = data.value.jobs;
   if (jobFilter.value === "active") {
-    return list.filter((j) => ACTIVE_STATES.has(j.state) || j.ended === null);
+    return list.filter((j) => j.ended === null && ACTIVE_STATES.has(j.state));
   }
   if (jobFilter.value === "done") {
     return list.filter((j) => j.state === "verified" || j.state === "cancelled");
   }
   if (jobFilter.value === "attention") {
-    return list.filter((j) => ATTENTION_STATES.has(j.state));
+    return list.filter(needsAttention);
   }
   return list;
 });
 
+const eventsByJob = computed(() => {
+  const groups = new Map<number, typeof data.value.events>();
+  for (const event of [...data.value.events].reverse()) {
+    const group = groups.get(event.job_id);
+    if (group) group.push(event);
+    else groups.set(event.job_id, [event]);
+  }
+  return groups;
+});
+
 function jobEvents(jobId: number) {
-  return data.value.events.filter((e) => e.job_id === jobId).slice().reverse();
+  return eventsByJob.value.get(jobId) ?? [];
 }
 
 function isJobExpanded(job: JobRow) {
   if (job.id in expandedJobs.value) return expandedJobs.value[job.id];
-  return job.ended === null || ATTENTION_STATES.has(job.state);
+  return job.ended === null || needsAttention(job);
 }
 
 function toggleJobExpand(job: JobRow) {
@@ -146,7 +163,7 @@ function doClearFinishedJobs() {
       <button class="secondary" @click="jobFilter = 'all'">查看全部任务</button>
     </div>
     <div v-else class="stack">
-      <article v-for="job in filteredJobs" :key="job.id" class="card job-card">
+      <article v-for="job in filteredJobs.slice(0, visibleCount)" :key="job.id" class="card job-card">
         <div class="job-head">
           <LoaderCircle v-if="isJobSpinning(job.state)" class="blue spin" />
           <CheckCircle2 v-else-if="job.state === 'verified'" class="green" />
@@ -190,12 +207,7 @@ function doClearFinishedJobs() {
             {{ isJobExpanded(job) ? "收起过程" : `查看过程 (${jobEvents(job.id).length})` }}
           </button>
           <button
-            v-if="
-              job.state === 'paused' ||
-              job.state === 'auth' ||
-              job.state === 'offline' ||
-              job.state === 'locked'
-            "
+            v-if="job.ended === null && ['paused', 'auth', 'offline', 'locked', 'retry'].includes(job.state)"
             class="secondary sm"
             @click="doResumeJob(job)"
             :disabled="busy"
@@ -225,6 +237,9 @@ function doClearFinishedJobs() {
           </div>
         </div>
       </article>
+      <button v-if="filteredJobs.length > visibleCount" class="secondary" @click="visibleCount += 80">
+        加载更多任务（剩余 {{ filteredJobs.length - visibleCount }} 条）
+      </button>
     </div>
   </section>
 </template>

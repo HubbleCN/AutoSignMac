@@ -63,7 +63,7 @@ function submit() {
       ElMessage.success("已导出加密备份文件（.asb）");
     } else {
       await ElMessageBox.confirm(
-        "恢复备份将覆盖当前数据库、存储密钥与已包含的加密 IPA。系统会先使用当前口令自动创建加密应急快照。确认继续？",
+        "恢复会替换数据库和存储密钥。系统会先用本次口令备份当前数据库和加密 IPA。若密钥不同，未随备份导入的 IPA 需要重新导入。确认继续？",
         "确认恢复备份",
         { confirmButtonText: "确认恢复", cancelButtonText: "取消" },
       );
@@ -71,7 +71,11 @@ function submit() {
       visible.value = false;
       pass.value = "";
       await sync();
-      ElMessage.success(`恢复完成（含 ${count} 个加密 IPA）`);
+      if (count === 0) {
+        ElMessage.warning("恢复完成。备份未包含 IPA，请检查版本库并重新导入缺失的安装包。");
+      } else {
+        ElMessage.success(`恢复完成（含 ${count} 个加密 IPA）`);
+      }
     }
   });
 }

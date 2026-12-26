@@ -13,6 +13,7 @@ use tauri::{AppHandle, Emitter, State};
 pub async fn import_ipa(path: String, state: State<'_, AppState>) -> Result<LibraryItem, String> {
     let dir = state.state_dir.clone();
     tokio::task::spawn_blocking(move || {
+        let store = open_store(&dir)?;
         let src = PathBuf::from(&path);
         let report = import_ipa_encrypted(&src, &dir).map_err(|e| format!("导入 IPA 失败: {e}"))?;
         let extracted_icon = extract_ipa_icon(&src).ok().flatten();
@@ -27,7 +28,6 @@ pub async fn import_ipa(path: String, state: State<'_, AppState>) -> Result<Libr
             size: report.size,
             created: unix_now(),
         };
-        let store = open_store(&dir)?;
         store.upsert_library_item(&item).map_err(|e| e.to_string())?;
         if let Ok(stale) = store.prune_unreferenced_library_by_bundle(&item.bundle, &item.hash) {
             for h in stale {

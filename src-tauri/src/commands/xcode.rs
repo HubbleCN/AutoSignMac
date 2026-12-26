@@ -180,10 +180,9 @@ fn spawn_build_and_install(
         let cfg_bg = configuration.clone();
 
         let res = tokio::task::spawn_blocking(move || -> Result<Option<(String, String)>, String> {
-            if let Ok(store) = open_store(&dir_bg) {
-                if !store.is_job_open(job_id).unwrap_or(false) {
-                    return Ok(None);
-                }
+            let store = open_store(&dir_bg)?;
+            if !store.is_current_build(job_id, app_id).map_err(|e| e.to_string())? {
+                return Ok(None);
             }
             let tmp_ipa = std::env::temp_dir().join(format!(
                 "autosign-xcode-build-{}.ipa",
@@ -204,23 +203,21 @@ fn spawn_build_and_install(
                 return Err(e.to_string());
             }
 
-            if let Ok(store) = open_store(&dir_bg) {
-                if !store.is_job_open(job_id).unwrap_or(false) {
-                    let _ = fs::remove_file(&tmp_ipa);
-                    return Ok(None);
-                }
-                let _ = store.update_job(
-                    job_id,
-                    "building",
-                    "编译完成，正在预检、加密入库并提取图标…",
-                    0,
-                    0,
-                    None,
-                    unix_now(),
-                );
-                update_tray_summary(&handle_bg, &dir_bg, &tray_bg);
-                let _ = handle_bg.emit("state-changed", ());
+            if !store.is_job_open(job_id).unwrap_or(false) {
+                let _ = fs::remove_file(&tmp_ipa);
+                return Ok(None);
             }
+            let _ = store.update_job(
+                job_id,
+                "building",
+                "编译完成，正在预检、加密入库并提取图标…",
+                0,
+                0,
+                None,
+                unix_now(),
+            );
+            update_tray_summary(&handle_bg, &dir_bg, &tray_bg);
+            let _ = handle_bg.emit("state-changed", ());
 
             let report = import_ipa_encrypted(&tmp_ipa, &dir_bg)
                 .map_err(|e| format!("预检或加密入库失败: {e}"));
@@ -244,36 +241,15 @@ fn spawn_build_and_install(
                 size: report.size,
                 created: now,
             };
-            let store = open_store(&dir_bg)?;
-            store.upsert_library_item(&item).map_err(|e| e.to_string())?;
-            store
-                .update_app_after_build(
-                    app_id,
-                    override_name.as_deref(),
-                    &report.bundle_id,
-                    override_signed_bundle.as_deref(),
-                    &report.hash,
-                    now,
-                )
-                .map_err(|e| e.to_string())?;
-            if let Ok(stale) =
-                store.prune_unreferenced_library_by_bundle(&report.bundle_id, &report.hash)
-            {
-                for h in stale {
-                    delete_ipa_files(&h, &dir_bg);
-                }
+            let Some(stale) = store.finish_build(
+                job_id, app_id, &item, override_name.as_deref(), override_signed_bundle.as_deref(),
+            ).map_err(|e| e.to_string())? else {
+                return Ok(None);
+            };
+            for h in stale {
+                delete_ipa_files(&h, &dir_bg);
             }
-
             let ver_label = format!("{} ({})", report.version, report.build);
-            let _ = store.update_job(
-                job_id,
-                "queued",
-                &format!("已编译 {ver_label}，等待签名并保数据覆盖安装…"),
-                0,
-                0,
-                None,
-                now,
-            );
             Ok(Some((report.name, ver_label)))
         })
         .await;
@@ -290,14 +266,9 @@ fn spawn_build_and_install(
             }
             Ok(Err(err_msg)) => {
                 let now = unix_now();
-                let mut should_notify = false;
-                if let Ok(store) = open_store(&state_dir) {
-                    if store.is_job_open(job_id).unwrap_or(false) {
-                        let _ = store.update_job(job_id, "failed", &err_msg, 1, 0, Some(now), now);
-                        let _ = store.update_app_error(app_id, "failed", &err_msg);
-                        should_notify = true;
-                    }
-                }
+                let should_notify = open_store(&state_dir)
+                    .and_then(|store| store.fail_build(job_id, app_id, &err_msg, now).map_err(|e| e.to_string()))
+                    .unwrap_or(false);
                 update_tray_summary(&app_handle, &state_dir, &tray_status_item);
                 let _ = app_handle.emit("state-changed", ());
                 if should_notify {
@@ -308,9 +279,7 @@ fn spawn_build_and_install(
                 let now = unix_now();
                 let msg = join_err.to_string();
                 if let Ok(store) = open_store(&state_dir) {
-                    if store.is_job_open(job_id).unwrap_or(false) {
-                        let _ = store.update_job(job_id, "failed", &msg, 1, 0, Some(now), now);
-                    }
+                    let _ = store.fail_build(job_id, app_id, &msg, now);
                 }
                 update_tray_summary(&app_handle, &state_dir, &tray_status_item);
                 let _ = app_handle.emit("state-changed", ());
@@ -341,14 +310,9 @@ pub async fn build_and_update_app(
             app.xcode_config.clone()
         };
         let now = unix_now();
-        let _ = store.cancel_open_jobs_for_app_with_reason(
-            app.id,
-            "已有新的编译更新任务，旧任务自动取消",
-            now,
-        );
         let reason = format!("正在编译 Xcode 工程（{} · {}）…", app.xcode_scheme, cfg);
         let job_id = store
-            .create_job(&app.name, "build", Some(app.id), "building", &reason, now)
+            .enqueue_manual_job(app.id, "build", &reason, now)
             .map_err(|e| e.to_string())?;
         Ok::<_, String>((job_id, app.name, app.xcode_project, app.xcode_scheme, cfg))
     })
@@ -460,17 +424,12 @@ pub async fn build_and_deploy_new_app(
                 id
             };
 
-            let _ = store.cancel_open_jobs_for_app_with_reason(
-                app_id,
-                "已有新的编译部署任务，旧任务自动取消",
-                now,
-            );
             let reason = format!(
                 "正在编译 Xcode 工程 {}（{} · {}）…",
                 info.name, scheme, cfg
             );
             let job_id = store
-                .create_job(&display_name, "build", Some(app_id), "building", &reason, now)
+                .enqueue_manual_job(app_id, "build", &reason, now)
                 .map_err(|e| e.to_string())?;
 
             Ok::<_, String>((

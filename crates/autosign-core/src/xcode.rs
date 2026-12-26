@@ -934,6 +934,7 @@ pub fn build_project_to_ipa(
     let key = &hex::encode(hasher.finalize())[..16];
     let dd_dir = state_dir.join("xcode-dd").join(key);
     fs::create_dir_all(&dd_dir)?;
+    crate::build_cache::mark_used(&dd_dir)?;
 
     let out = Command::new("/usr/bin/xcodebuild")
         .arg(flag)

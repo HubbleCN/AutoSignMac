@@ -85,6 +85,8 @@ pub async fn restore_backup_file(
 ) -> Result<usize, String> {
     let dir = state.state_dir.clone();
     let notify = state.tick_notify.clone();
+    let _scheduler = state.scheduler_lock.lock().await;
+    let _build = state.build_lock.lock().await;
     let count = tokio::task::spawn_blocking(move || {
         let blob = fs::read(&src_path).map_err(|e| format!("读取备份文件失败: {e}"))?;
         restore_backup(&blob, &dir, &passphrase).map_err(|e| format!("恢复备份失败: {e}"))

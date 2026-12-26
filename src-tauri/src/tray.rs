@@ -36,7 +36,7 @@ pub fn compute_tray_summary(state_dir: &Path) -> String {
     let Ok(store) = open_store(state_dir) else {
         return "AutoSignMac · 后台运行中".to_string();
     };
-    let jobs = store.list_jobs().unwrap_or_default();
+    let jobs = store.open_jobs(None).unwrap_or_default();
     if let Some(j) = jobs
         .iter()
         .find(|j| matches!(j.state.as_str(), "building" | "signing" | "installing" | "verifying"))

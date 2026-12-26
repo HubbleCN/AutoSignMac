@@ -36,7 +36,8 @@ pub fn run() {
         state_dir: state_dir.clone(),
         worker: worker.clone(),
         tick_notify: tick_notify.clone(),
-        build_lock,
+        scheduler_lock: scheduler_lock.clone(),
+        build_lock: build_lock.clone(),
         xcode_cache: xcode_cache.clone(),
         tray_status_item: tray_status_item.clone(),
     };
@@ -57,6 +58,7 @@ pub fn run() {
         })
         .setup(move |app| {
             if let Ok(store) = state::open_store(&state_dir) {
+                store.recover_startup_jobs(autosign_core::store::unix_now())?;
                 if let Ok(stale) = store.prune_duplicate_library_items() {
                     for h in stale {
                         autosign_core::ipa::delete_ipa_files(&h, &state_dir);
@@ -71,6 +73,7 @@ pub fn run() {
                 tray_status_item.clone(),
             )?;
 
+            scheduler::start_cache_cleanup(state_dir.clone(), build_lock.clone());
             start_scheduler(
                 app.handle().clone(),
                 state_dir.clone(),

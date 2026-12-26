@@ -12,6 +12,27 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::Notify;
 use tracing::{info, warn};
 
+pub fn start_cache_cleanup(state_dir: PathBuf, build_lock: Arc<tokio::sync::Mutex<()>>) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let dir = state_dir.clone();
+            let guard = build_lock.clone().lock_owned().await;
+            let result = tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                autosign_core::build_cache::prune_build_cache(&dir, std::time::SystemTime::now())
+            })
+            .await;
+            match result {
+                Ok(Ok(0)) => {}
+                Ok(Ok(count)) => info!("已清理 {count} 个超过 30 天未使用的构建缓存"),
+                Ok(Err(err)) => warn!("构建缓存清理未全部完成: {err}"),
+                Err(err) => warn!("构建缓存清理任务异常: {err}"),
+            }
+            tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
+        }
+    });
+}
+
 pub fn start_scheduler(
     app_handle: AppHandle,
     state_dir: PathBuf,

@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -102,6 +102,7 @@ pub struct EventRow {
 pub struct Store {
     db_path: PathBuf,
     conn: Connection,
+    _access: Option<fs::File>,
 }
 
 pub fn unix_now() -> i64 {
@@ -115,12 +116,23 @@ impl Store {
     /// Open (or create) the AutoSignMac SQLite database in WAL mode.
     pub fn open(dir: &Path) -> Result<Self, StoreError> {
         fs::create_dir_all(dir)?;
+        let access = Self::access_file(dir)?;
+        access.try_lock_shared().map_err(|_| std::io::Error::other("正在恢复备份，请稍后再试"))?;
+        Self::open_locked(dir, Some(access))
+    }
+
+    pub(crate) fn access_file(dir: &Path) -> std::io::Result<fs::File> {
+        fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .open(dir.join(".store.lock"))
+    }
+
+    pub(crate) fn open_locked(dir: &Path, access: Option<fs::File>) -> Result<Self, StoreError> {
         let db_path = dir.join("autosign.sqlite3");
         let conn = Connection::open(&db_path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        let store = Self { db_path, conn };
+        let store = Self { db_path, conn, _access: access };
         store.migrate()?;
         Ok(store)
     }
@@ -215,6 +227,7 @@ impl Store {
                 ended INTEGER
             );
 
+            CREATE INDEX IF NOT EXISTS jobs_open_app ON jobs(app_id, id DESC) WHERE ended IS NULL;
             CREATE TABLE IF NOT EXISTS events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
@@ -534,15 +547,19 @@ impl Store {
     }
 
     pub fn list_apps(&self) -> Result<Vec<AppRow>, StoreError> {
-        let mut stmt = self.conn.prepare(
+        self.query_apps("ORDER BY expires ASC, id ASC", [])
+    }
+
+    fn query_apps(&self, filter: &str, args: impl rusqlite::Params) -> Result<Vec<AppRow>, StoreError> {
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT id, name, bundle_id, signed_bundle_id, ipa_hash, device_udid,
                     team_id, identity_sha1, expires, enabled, profile_uuid, status,
                     last_signed, last_installed, last_error,
                     xcode_project, xcode_scheme, xcode_config, last_built, created
-             FROM apps ORDER BY expires ASC, id ASC",
-        )?;
+             FROM apps {filter}",
+        ))?;
         let rows = stmt
-            .query_map([], |r| {
+            .query_map(args, |r| {
                 Ok(AppRow {
                     id: r.get(0)?,
                     name: r.get(1)?,
@@ -589,6 +606,47 @@ impl Store {
         Ok(())
     }
 
+    /// Publish a build only while it still owns the job. Delete stale files after commit.
+    pub fn finish_build(
+        &self,
+        job_id: i64,
+        app_id: i64,
+        item: &LibraryItem,
+        name: Option<&str>,
+        signed_bundle: Option<&str>,
+    ) -> Result<Option<Vec<String>>, StoreError> {
+        let tx = self.begin_write()?;
+        if !self.is_current_build(job_id, app_id)? {
+            return Ok(None);
+        }
+        self.upsert_library_item(item)?;
+        self.update_app_after_build(app_id, name, &item.bundle, signed_bundle, &item.hash, item.created)?;
+        let stale = self.prune_unreferenced_library_by_bundle(&item.bundle, &item.hash)?;
+        let reason = format!("已编译 {} ({})，等待签名并保数据覆盖安装…", item.version, item.build);
+        self.update_job(job_id, "queued", &reason, 0, 0, None, item.created)?;
+        tx.commit()?;
+        Ok(Some(stale))
+    }
+
+    pub fn fail_build(&self, job_id: i64, app_id: i64, msg: &str, ts: i64) -> Result<bool, StoreError> {
+        let tx = self.begin_write()?;
+        if !self.is_current_build(job_id, app_id)? {
+            return Ok(false);
+        }
+        self.update_job(job_id, "failed", msg, 1, 0, Some(ts), ts)?;
+        self.update_app_error(app_id, "failed", msg)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn is_current_build(&self, job_id: i64, app_id: i64) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE id = ?1 AND app_id = ?2
+             AND state = 'building' AND ended IS NULL)",
+            params![job_id, app_id], |r| r.get(0),
+        )?)
+    }
+
     pub fn update_app_after_build(
         &self,
         app_id: i64,
@@ -624,7 +682,7 @@ impl Store {
     }
 
     pub fn get_app(&self, app_id: i64) -> Result<Option<AppRow>, StoreError> {
-        Ok(self.list_apps()?.into_iter().find(|a| a.id == app_id))
+        Ok(self.query_apps("WHERE id = ?1", [app_id])?.pop())
     }
 
     pub fn find_app_by_device_and_bundle(
@@ -711,6 +769,32 @@ impl Store {
         Ok(())
     }
 
+    pub fn begin_write(&self) -> Result<Transaction<'_>, StoreError> {
+        Ok(Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?)
+    }
+
+    pub fn recover_startup_jobs(&self, ts: i64) -> Result<(), StoreError> {
+        let tx = self.begin_write()?;
+        // Older versions incorrectly marked suspended jobs as finished.
+        self.conn.execute(
+            "UPDATE jobs SET ended = NULL, next_retry = 0
+             WHERE state IN ('auth', 'paused') AND ended IS NOT NULL
+             AND id IN (SELECT MAX(id) FROM jobs GROUP BY app_id)
+             AND app_id IN (SELECT id FROM apps WHERE status IN ('auth', 'paused'))", [],
+        )?;
+        for job in self.open_jobs(None)? {
+            if job.state == "building" {
+                let reason = "上次编译中断，请重新编译";
+                self.update_job(job.id, "failed", reason, job.attempts, 0, Some(ts), ts)?;
+                if let Some(id) = job.app_id {
+                    self.update_app_error(id, "failed", reason)?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn create_job(
         &self,
         name: &str,
@@ -740,11 +824,15 @@ impl Store {
         ended: Option<i64>,
         ts: i64,
     ) -> Result<(), StoreError> {
-        self.conn.execute(
-            "UPDATE jobs SET state = ?1, reason = ?2, attempts = ?3, next_retry = ?4, ended = ?5 WHERE id = ?6",
+        let tx = self.conn.is_autocommit().then(|| self.begin_write()).transpose()?;
+        let changed = self.conn.execute(
+            "UPDATE jobs SET state = ?1, reason = ?2, attempts = ?3, next_retry = ?4, ended = ?5 WHERE id = ?6 AND ended IS NULL",
             params![state, reason, attempts, next_retry, ended, job_id],
         )?;
-        self.record_event(job_id, state, reason, ts)?;
+        if changed > 0 {
+            self.record_event(job_id, state, reason, ts)?;
+        }
+        if let Some(tx) = tx { tx.commit()?; }
         Ok(())
     }
 
@@ -763,12 +851,22 @@ impl Store {
     }
 
     pub fn list_jobs(&self) -> Result<Vec<JobRow>, StoreError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, name, kind, app_id, state, reason, attempts, next_retry, created, ended
-             FROM jobs ORDER BY id DESC",
-        )?;
+        self.query_jobs("ORDER BY id DESC", [])
+    }
+
+    pub fn open_jobs(&self, app_id: Option<i64>) -> Result<Vec<JobRow>, StoreError> {
+        match app_id {
+            Some(id) => self.query_jobs("WHERE ended IS NULL AND app_id = ?1 ORDER BY id DESC", [id]),
+            None => self.query_jobs("WHERE ended IS NULL ORDER BY id DESC", []),
+        }
+    }
+
+    fn query_jobs(&self, filter: &str, args: impl rusqlite::Params) -> Result<Vec<JobRow>, StoreError> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT id, name, kind, app_id, state, reason, attempts, next_retry, created, ended FROM jobs {filter}"
+        ))?;
         let rows = stmt
-            .query_map([], |r| {
+            .query_map(args, |r| {
                 Ok(JobRow {
                     id: r.get(0)?,
                     name: r.get(1)?,
@@ -836,18 +934,24 @@ impl Store {
         let Some(app) = self.get_app(app_id)? else {
             return Err(StoreError::Db(rusqlite::Error::QueryReturnedNoRows));
         };
+        let tx = self.begin_write()?;
         let cancel_reason = match kind {
+            "build" => "已有新的编译任务，旧任务自动取消",
             "upgrade" => "已有新的升级任务，旧任务自动取消",
             "deploy" => "已有新的部署任务，旧任务自动取消",
             _ => "已有新的续签任务，旧任务自动取消",
         };
         self.cancel_open_jobs_for_app_with_reason(app_id, cancel_reason, ts)?;
-        self.create_job(&app.name, kind, Some(app_id), "queued", reason, ts)
+        let state = if kind == "build" { "building" } else { "queued" };
+        let id = self.create_job(&app.name, kind, Some(app_id), state, reason, ts)?;
+        tx.commit()?;
+        Ok(id)
     }
 
     /// Reset a paused/auth/offline/locked/retry job back to `queued` so the scheduler runs it immediately.
     pub fn resume_job(&self, job_id: i64, ts: i64) -> Result<(), StoreError> {
-        let Some(job) = self.list_jobs()?.into_iter().find(|j| j.id == job_id) else {
+        let tx = self.begin_write()?;
+        let Some(job) = self.query_jobs("WHERE id = ?1 AND ended IS NULL", [job_id])?.pop() else {
             return Ok(());
         };
         if matches!(
@@ -856,6 +960,7 @@ impl Store {
         ) {
             self.update_job(job_id, "queued", "用户手动恢复任务，等待立即执行", 0, 0, None, ts)?;
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -900,20 +1005,12 @@ impl Store {
 
     /// Mark an open job as cancelled.
     pub fn cancel_job(&self, job_id: i64, ts: i64) -> Result<(), StoreError> {
-        let Some(job) = self.list_jobs()?.into_iter().find(|j| j.id == job_id) else {
+        let tx = self.begin_write()?;
+        let Some(job) = self.query_jobs("WHERE id = ?1 AND ended IS NULL", [job_id])?.pop() else {
             return Ok(());
         };
-        if job.ended.is_none() {
-            self.update_job(
-                job_id,
-                "cancelled",
-                "用户已取消任务",
-                job.attempts,
-                0,
-                Some(ts),
-                ts,
-            )?;
-        }
+        self.update_job(job_id, "cancelled", "用户已取消任务", job.attempts, 0, Some(ts), ts)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -925,9 +1022,8 @@ impl Store {
         ts: i64,
     ) -> Result<usize, StoreError> {
         let open_ids: Vec<(i64, i64)> = self
-            .list_jobs()?
+            .open_jobs(Some(app_id))?
             .into_iter()
-            .filter(|j| j.app_id == Some(app_id) && j.ended.is_none())
             .map(|j| (j.id, j.attempts))
             .collect();
         let count = open_ids.len();
@@ -954,6 +1050,53 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_restores_only_the_latest_legacy_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let app = store.insert_app("App", "a", "a", "h", "u", "t", "s", true, 1).unwrap();
+        let old = store.enqueue_manual_job(app, "renew", "old", 2).unwrap();
+        store.update_job(old, "auth", "expired", 0, 0, Some(3), 3).unwrap();
+        let latest = store.enqueue_manual_job(app, "renew", "latest", 4).unwrap();
+        store.update_job(latest, "paused", "error", 5, 9, Some(5), 5).unwrap();
+        store.update_app_error(app, "paused", "error").unwrap();
+        store.recover_startup_jobs(6).unwrap();
+        store.resume_job(old, 7).unwrap();
+        assert!(!store.is_job_open(old).unwrap());
+        assert!(store.is_job_open(latest).unwrap());
+        assert_eq!(store.soonest_retry_ts().unwrap(), None);
+        store.resume_job(latest, 8).unwrap();
+        assert_eq!(store.soonest_retry_ts().unwrap(), Some(0));
+    }
+
+    #[test]
+    fn superseded_and_interrupted_builds_cannot_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let app = store.insert_app("App", "a", "a", "old", "u", "t", "s", true, 1).unwrap();
+        let first = store.enqueue_manual_job(app, "build", "first", 2).unwrap();
+        let second = store.enqueue_manual_job(app, "build", "second", 3).unwrap();
+        let item = LibraryItem {
+            hash: "new".into(), name: "App".into(), bundle: "a".into(),
+            version: "1".into(), build: "2".into(), extensions: 0, size: 1, created: 4,
+        };
+        store.update_job(first, "building", "late", 0, 0, None, 4).unwrap();
+        assert!(!store.fail_build(first, app, "late error", 4).unwrap());
+        assert_eq!(store.finish_build(first, app, &item, None, None).unwrap(), None);
+        assert!(store.list_library().unwrap().is_empty());
+        drop(store);
+        let store = Store::open(dir.path()).unwrap();
+        store.recover_startup_jobs(5).unwrap();
+        assert!(!store.is_job_open(second).unwrap());
+        assert_eq!(store.get_app(app).unwrap().unwrap().ipa_hash, "old");
+        let latest = store.enqueue_manual_job(app, "build", "third", 6).unwrap();
+        assert!(store.finish_build(latest, app, &item, None, None).unwrap().is_some());
+        assert_eq!(store.get_app(app).unwrap().unwrap().ipa_hash, "new");
+        let jobs = store.open_jobs(Some(app)).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].state, "queued");
+    }
 
     #[test]
     fn store_full_crud_roundtrip() {
