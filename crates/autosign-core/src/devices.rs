@@ -78,14 +78,16 @@ fn run_devicectl(args: &[&str], device: Option<&str>, timeout_secs: u64) -> Resu
     let stderr = String::from_utf8_lossy(&out.stderr);
 
     if !out.status.success() {
-        let detail = if !stderr.trim().is_empty() {
-            stderr.trim().to_string()
-        } else {
-            stdout.trim().to_string()
-        };
-        let lower = detail.to_lowercase();
-        if lower.contains("locked") || lower.contains("passcode") {
-            return Err(DeviceError::Locked("设备已锁屏，请解锁后重试".to_string()));
+        let detail = extract_devicectl_error_details(&stdout, &stderr);
+        let lower = format!("{}\n{}", stderr, detail).to_lowercase();
+        if lower.contains("locked")
+            || lower.contains("passcode")
+            || lower.contains("unlock the device")
+            || lower.contains("unlock your device")
+            || lower.contains("0xe800001a")
+            || lower.contains("deviceislocked")
+        {
+            return Err(DeviceError::Locked("设备当前已锁屏，请解锁后重试".to_string()));
         }
         if lower.contains("not currently reachable")
             || lower.contains("error 1011")
@@ -102,9 +104,9 @@ fn run_devicectl(args: &[&str], device: Option<&str>, timeout_secs: u64) -> Resu
             || lower.contains("invalidated")
             || lower.contains("error 4000")
         {
-            return Err(DeviceError::Offline(summarize_error(&detail)));
+            return Err(DeviceError::Offline(detail));
         }
-        return Err(DeviceError::Command(summarize_error(&detail)));
+        return Err(DeviceError::Command(detail));
     }
 
     let parsed: Value =
@@ -133,14 +135,76 @@ fn run_devicectl(args: &[&str], device: Option<&str>, timeout_secs: u64) -> Resu
     Ok(result)
 }
 
-fn summarize_error(raw: &str) -> String {
-    raw.lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty() && !l.starts_with('{'))
-        .unwrap_or("CoreDevice 操作失败")
-        .chars()
-        .take(200)
-        .collect()
+fn collect_error_strings(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::Object(map) => {
+            for key in [
+                "localizedDescription",
+                "NSLocalizedDescription",
+                "NSLocalizedFailureReason",
+                "NSLocalizedRecoverySuggestion",
+                "string",
+            ] {
+                if let Some(val) = map.get(key) {
+                    if let Some(s) = val.as_str() {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
+                            out.push(trimmed.to_string());
+                        }
+                    } else {
+                        collect_error_strings(val, out);
+                    }
+                }
+            }
+            for nested_key in ["userInfo", "NSUnderlyingError", "NSUnderlyingErrors"] {
+                if let Some(nested) = map.get(nested_key) {
+                    collect_error_strings(nested, out);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_error_strings(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extract full error chain from `devicectl` JSON `stdout` (`error` + nested `NSUnderlyingError`)
+/// merged with meaningful non-JSON lines from `stderr`.
+pub fn extract_devicectl_error_details(stdout: &str, stderr: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Ok(parsed) = serde_json::from_str::<Value>(stdout) {
+        if let Some(err_obj) = parsed.get("error") {
+            collect_error_strings(err_obj, &mut parts);
+        }
+    }
+    for line in stderr.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('{') {
+            continue;
+        }
+        let cleaned = line.strip_prefix("ERROR: ").unwrap_or(line).trim();
+        if !cleaned.is_empty() && !parts.iter().any(|x| x == cleaned || x.contains(cleaned)) {
+            parts.push(line.to_string());
+        }
+    }
+    if parts.is_empty() {
+        let fallback = if !stderr.trim().is_empty() {
+            stderr
+        } else {
+            stdout
+        };
+        return fallback
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('{'))
+            .unwrap_or("CoreDevice 操作失败")
+            .chars()
+            .take(360)
+            .collect();
+    }
+    parts.join(" | ").chars().take(360).collect()
 }
 
 fn str_at<'a>(v: &'a Value, paths: &[&str]) -> &'a str {
@@ -417,4 +481,40 @@ pub fn verify_installed_app_for_team(
         profile_expires_ts: prof.expires,
         reason: "应用与新描述文件均已核验通过".to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_devicectl_error_details_reads_underlying_json_and_detects_lock() {
+        let stdout = r#"{
+            "info": { "outcome": "failed" },
+            "error": {
+                "code": 3002,
+                "domain": "com.apple.dt.CoreDeviceError",
+                "localizedDescription": "Failed to install the app on the device.",
+                "userInfo": {
+                    "NSUnderlyingError": {
+                        "code": 4,
+                        "userInfo": {
+                            "NSLocalizedDescription": {
+                                "string": "Unable to install app while device is locked."
+                            },
+                            "NSLocalizedRecoverySuggestion": {
+                                "string": "Unlock the device and try again."
+                            }
+                        }
+                    }
+                }
+            }
+        }"#;
+        let stderr = "ERROR: Failed to install the app on the device. (com.apple.dt.CoreDeviceError error 3002 (0xBBA))";
+        let detail = extract_devicectl_error_details(stdout, stderr);
+        assert!(detail.contains("Failed to install the app on the device."));
+        assert!(detail.contains("Unable to install app while device is locked."));
+        assert!(detail.contains("Unlock the device and try again."));
+        assert!(detail.to_lowercase().contains("locked"));
+    }
 }

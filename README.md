@@ -10,7 +10,7 @@
 ## 核心特性
 
 - **零 Anisette / 零密码存储**：直接复用你在 Xcode（`Settings → Accounts`）中已登录的官方 Apple ID 会话与钥匙串 `Apple Development` 身份，通过苹果官方 `xcodebuild -allowProvisioningUpdates` 刷新 7 天 `.mobileprovision`，避免远程 Anisette 风控。
-- **息屏锁屏也能无线续签**：仅在设备重启后尚未首次解锁（BFU，`unlockedSinceBoot == false`）或 CoreDevice 明确拒绝时等待；日常息屏锁屏（AFU）可直接通过局域网无线刷新描述文件并覆盖安装。
+- **锁屏 / 离线智能等待**：当设备离线或锁屏（或重启后尚未解锁）时自动进入零失败计数的等待状态（锁屏 60 秒快速复查，不重复请求描述文件），一旦设备解锁并在线即刻自动恢复续签。
 - **保数据覆盖安装与严格核验**：使用 macOS 原生 `/usr/bin/codesign` 与 `/usr/bin/xcrun devicectl` 覆盖安装，**绝不卸载应用**（完整保留 `UserDefaults` / `Documents` / Keychain），安装后自动回读设备描述文件确认到期时间确实推进。
 - **Xcode 源码直连闭环**：
   - 自动发现最近在 Xcode 中打开的 `.xcodeproj` / `.xcworkspace`，一键直选或直接拖入弹窗识别，自动解析 Scheme 与构建配置。

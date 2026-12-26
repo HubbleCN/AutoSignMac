@@ -62,13 +62,18 @@ impl<'a> RenewalEngine for LiveRenewalEngine<'a> {
         let Some(dev) = devs.into_iter().find(|d| d.udid.eq_ignore_ascii_case(udid)) else {
             return Err(RenewalError::Offline("未在 CoreDevice 中发现目标设备".to_string()));
         };
-        let (online, _locked, unlocked_since_boot, err) = devices::probe_device(&dev.identifier);
+        let (online, locked, unlocked_since_boot, err) = devices::probe_device(&dev.identifier);
         if !online {
             return Err(RenewalError::Offline(err));
         }
         if unlocked_since_boot == Some(false) {
             return Err(RenewalError::Locked(
                 "设备重启后尚未首次解锁，等待解锁后自动续签".to_string(),
+            ));
+        }
+        if locked == Some(true) {
+            return Err(RenewalError::Locked(
+                "设备当前已锁屏，等待解锁后自动续签".to_string(),
             ));
         }
         if unlocked_since_boot.is_none() && !err.is_empty() {
@@ -167,6 +172,18 @@ impl<'a> RenewalEngine for LiveRenewalEngine<'a> {
         devices::install_app_bundle(&dev.identifier, &signed_app).map_err(|e| match e {
             devices::DeviceError::Offline(m) => RenewalError::Offline(m),
             devices::DeviceError::Locked(m) => RenewalError::Locked(m),
+            devices::DeviceError::Command(msg) => {
+                // Device may have auto-locked or gone offline mid-signing (e.g. CoreDeviceError 3002).
+                let (online, locked, unlocked_since_boot, _) =
+                    devices::probe_device(&dev.identifier);
+                if !online {
+                    RenewalError::Offline("安装时设备已离线，等待上线后自动重试".to_string())
+                } else if locked == Some(true) || unlocked_since_boot == Some(false) {
+                    RenewalError::Locked("安装时设备已锁屏，等待解锁后自动续签".to_string())
+                } else {
+                    RenewalError::Failed(msg)
+                }
+            }
             other => RenewalError::Failed(other.to_string()),
         })?;
 
@@ -289,7 +306,10 @@ pub fn run_tick_with_hook<E: RenewalEngine, H: FnMut()>(
     }
 
     // 2. Scan apps with an explicit open job OR enabled apps entering the renewal window
-    for app in apps {
+    for snapshot in apps {
+        let Some(app) = store.get_app(snapshot.id)? else {
+            continue;
+        };
         let existing = store
             .list_jobs()?
             .into_iter()
@@ -345,6 +365,11 @@ pub fn run_tick_with_hook<E: RenewalEngine, H: FnMut()>(
                 continue;
             }
         }
+
+        // Re-fetch fresh AppRow right before installing in case a concurrent build updated ipa_hash.
+        let Some(app) = store.get_app(app.id)? else {
+            continue;
+        };
 
         let mut progress_cb = |phase: &str, msg: &str| {
             if store.is_job_open(job_id).unwrap_or(false) {
@@ -730,5 +755,67 @@ mod tests {
             store.list_jobs().unwrap().into_iter().find(|j| j.id == fresh_job).unwrap().state,
             "verified"
         );
+    }
+
+    #[test]
+    fn scheduler_refetches_latest_app_row_before_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let now = 1_800_000_000i64;
+        let app_id = store
+            .insert_app("AppA", "com.a", "com.a", "old_hash", "U1", "T1", "S1", true, now)
+            .unwrap();
+
+        struct MutatingEngine<'a> {
+            store: &'a Store,
+            app_id: i64,
+            seen_hash: String,
+        }
+
+        impl<'a> RenewalEngine for MutatingEngine<'a> {
+            fn probe_device(&mut self, _udid: &str) -> Result<bool, RenewalError> {
+                // Simulate concurrent Xcode build finishing & pruning old_hash during probe.
+                self.store
+                    .update_app_after_build(self.app_id, None, "com.a", None, "new_hash", 1_800_000_010)
+                    .unwrap();
+                Ok(true)
+            }
+            fn refresh_and_install(
+                &mut self,
+                app: &AppRow,
+                now: i64,
+                _report: &mut dyn FnMut(&str, &str),
+            ) -> Result<ProvisionResult, RenewalError> {
+                self.seen_hash = app.ipa_hash.clone();
+                Ok(ProvisionResult {
+                    profile_uuid: "uuid-new".to_string(),
+                    expires: now + 7 * 86400,
+                    app_dir_marker: "dev".to_string(),
+                })
+            }
+            fn verify(
+                &mut self,
+                _app: &AppRow,
+                expected_uuid: &str,
+                min_expiry: i64,
+            ) -> Result<VerifyResult, RenewalError> {
+                Ok(VerifyResult {
+                    ok: true,
+                    app_present: true,
+                    profile_present: true,
+                    profile_uuid: expected_uuid.to_string(),
+                    profile_expires_ts: min_expiry + 7 * 86400,
+                    reason: "ok".to_string(),
+                })
+            }
+        }
+
+        let mut engine = MutatingEngine {
+            store: &store,
+            app_id,
+            seen_hash: String::new(),
+        };
+        assert_eq!(run_tick(&store, &mut engine, now + 10).unwrap(), 1);
+        assert_eq!(engine.seen_hash, "new_hash");
     }
 }
